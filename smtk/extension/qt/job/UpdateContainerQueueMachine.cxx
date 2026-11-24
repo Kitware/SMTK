@@ -110,9 +110,17 @@ UpdateContainerQueueMachine::Result UpdateContainerQueueMachine::operateInternal
                      << "inspect" << QString::fromStdString(queue->name());
     proc.setArguments(processArguments);
     proc.start();
-    proc.waitForFinished(-1);
-    ok = (proc.exitStatus() == QProcess::ExitStatus::NormalExit && proc.exitCode() == 0);
-    if (ok)
+    if (!proc.waitForFinished(-1) || proc.exitStatus() != QProcess::NormalExit)
+    {
+      smtkErrorMacro(
+        this->log(),
+        "Could not inspect the container machine using " << proc.program().toStdString() << ": "
+                                                         << proc.errorString().toStdString());
+      queue->setQueueOnline(false);
+      return this->createResult(smtk::operation::Operation::Outcome::FAILED);
+    }
+    // An unsuccessful inspect is expected when the named machine does not exist.
+    if (proc.exitCode() == 0)
     {
       auto machineInfo = nlohmann::json::parse(proc.readAllStandardOutput().toStdString());
       // std::cout << "inspected: " << machineInfo.dump(2) << "\n";
@@ -129,18 +137,6 @@ UpdateContainerQueueMachine::Result UpdateContainerQueueMachine::operateInternal
         queue->setMaximumJobSize(machineInfo[0]["Resources"]["CPUs"].get<int>());
       }
     }
-    else
-    {
-      // Machine doesn't exist or podman command not found.
-      // Assume podman was found but machine doesn't exist.
-      machineExists = false;
-      ok = true;
-    }
-  }
-
-  if (!ok)
-  {
-    return this->createResult(smtk::operation::Operation::Outcome::FAILED);
   }
 
   // If the root job directory doesn't match the existing machine, we need to remove
@@ -205,9 +201,9 @@ UpdateContainerQueueMachine::Result UpdateContainerQueueMachine::operateInternal
                      << "-v" << mountSpec << QString::fromStdString(queue->name());
     proc.setArguments(processArguments);
     proc.start();
-    proc.waitForFinished(-1);
     // If this fails, the job has failed and the queue is in a bad state.
-    ok = (proc.exitStatus() == QProcess::ExitStatus::NormalExit && proc.exitCode() == 0);
+    ok =
+      proc.waitForFinished(-1) && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
     // std::cerr << proc.readAllStdout().toStdString() << "\n";
     if (ok)
     {
@@ -230,9 +226,9 @@ UpdateContainerQueueMachine::Result UpdateContainerQueueMachine::operateInternal
                      << "start" << QString::fromStdString(queue->name());
     proc.setArguments(processArguments);
     proc.start();
-    proc.waitForFinished(-1);
     // If this fails, the job has failed and the queue is in a bad state.
-    ok = (proc.exitStatus() == QProcess::ExitStatus::NormalExit && proc.exitCode() == 0);
+    ok =
+      proc.waitForFinished(-1) && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
     auto startLog = proc.readAllStandardOutput().toStdString();
     auto startErr = proc.readAllStandardError().toStdString();
     if (!ok && startErr.find("already running") != std::string::npos)

@@ -30,6 +30,7 @@
 
 #include <QPointer>
 #include <QProcess>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <cctype>
@@ -54,6 +55,7 @@
 #endif
 
 using namespace smtk::job::db;
+using namespace smtk::string::literals;
 
 namespace smtk
 {
@@ -90,6 +92,20 @@ inline std::string& trim(std::string& s)
   return s;
 }
 
+smtk::string::Token containerEngineType(const std::filesystem::path& executable)
+{
+  const auto name = QString::fromStdString(executable.filename().string());
+  if (name.contains("podman", Qt::CaseInsensitive))
+  {
+    return "podman"_token;
+  }
+  if (name.contains("docker", Qt::CaseInsensitive))
+  {
+    return "docker"_token;
+  }
+  return {};
+}
+
 bool usesPodmanMachine(const smtk::string::Token& engine)
 {
   if (engine.data() != "podman")
@@ -123,7 +139,6 @@ void addConnectionArguments(
 } // anonymous namespace
 
 using namespace smtk::job;
-using namespace smtk::string::literals;
 
 class ContainerQueue::Internal
 {
@@ -486,7 +501,7 @@ void ContainerQueue::projectRootChanged(const std::filesystem::path&)
   if (auto operationManager = this->operationManager())
   {
     auto op = operationManager->create<UpdateContainerQueueMachine>();
-    if (op->parameters()->associate(shared_from_this()))
+    if (op && op->parameters()->associate(shared_from_this()))
     {
       operationManager->launchers()(op);
       didLaunch = true;
@@ -529,19 +544,20 @@ bool ContainerQueue::setEngineExecutable(std::filesystem::path engineExecutable)
   {
     return false;
   }
-  if (engineExecutable.string().rfind("podman") != std::string::npos)
+  const auto engine = containerEngineType(engineExecutable);
+  if (!engine.valid())
   {
-    m_p->m_engine = "podman"_token;
-    m_p->m_engineExecutable = engineExecutable;
-    return true;
+    return false;
   }
-  else if (engineExecutable.string().rfind("docker") != std::string::npos)
-  {
-    m_p->m_engine = "docker"_token;
-    m_p->m_engineExecutable = engineExecutable;
-    return true;
-  }
-  return false;
+  m_p->m_engine = engine;
+  m_p->m_engineExecutable = std::move(engineExecutable);
+  return true;
+}
+
+bool ContainerQueue::isEngineExecutableAvailable(const std::filesystem::path& executable)
+{
+  return containerEngineType(executable).valid() &&
+    !QStandardPaths::findExecutable(QString::fromStdString(executable.string())).isEmpty();
 }
 
 int ContainerQueue::dockerUID() const

@@ -26,15 +26,14 @@
 #include "pqPropertyLinks.h"
 #include "pqServer.h"
 #include "pqServerManagerModel.h"
+#include "vtkSMPropertyHelper.h"
 #include "vtkSMProxy.h"
 #include "vtkSMSessionProxyManager.h"
 
 #include <QPointer>
 #include <QTimer>
-#include <QtGlobal> // For Q_OS_WIN
 
 #include <map>
-#include <set>
 
 using namespace smtk::string::literals;
 
@@ -49,15 +48,48 @@ namespace job
 namespace
 {
 
-// Queues this registrar has added to the job manager (for removal upon unregistration).
-std::set<std::shared_ptr<smtk::qt::job::ContainerQueue>> g_queuesToRemove;
+struct ContainerQueueRegistration
+{
+  std::weak_ptr<smtk::common::Managers> managers;
+  std::shared_ptr<smtk::qt::job::ContainerQueue> queue;
+  pqPropertyLinks projectRootLink;
+  pqPropertyLinks containerEngineLink;
+};
 
-pqPropertyLinks g_projectRootLink;
-pqPropertyLinks g_containerEngineLink;
+std::map<smtk::common::Managers*, ContainerQueueRegistration> g_containerQueues;
 QPointer<pqServerManagerModel> g_settingsModel;
 
 // Observe completion independently of the lifetime of any task's view.
 std::map<smtk::operation::Manager*, smtk::operation::Observers::Key> g_artifactObservers;
+
+std::shared_ptr<smtk::qt::job::ContainerQueue> createContainerQueue(
+  const smtk::common::Managers::Ptr& managers,
+  const std::string& engine,
+  const std::string& projectsRoot)
+{
+  auto jobs = managers->get<smtk::job::Manager::Ptr>();
+  auto queue = smtk::qt::job::ContainerQueue::createOrRestore<smtk::qt::job::ContainerQueue>(
+    /* name */ "container_queue",
+    /* description */
+    R"(A queue that runs each of its jobs in a container hosted by the local machine.)",
+    /* location */ "localhost",
+    /* maximum job size */ -1,
+    /* capability tags */ { "container"_token, "bash"_token, "local"_token },
+    engine,
+    /* remove queue on destruction */ false,
+    smtk::common::UUID("d865c244-55c1-4b37-8d91-e179196db51a"),
+    projectsRoot,
+    /* docker UID */ -1,
+    /* docker GID */ -1,
+    managers->get<smtk::resource::Manager::Ptr>(),
+    managers->get<smtk::operation::Manager::Ptr>(),
+    jobs);
+  if (queue && jobs->queues().manage(queue))
+  {
+    jobs->activeQueue().switchTo(queue.get());
+  }
+  return queue;
+}
 
 // This is called whenever a new pqServer attaches and monitors the SMTK settings for
 // changes. Copy the loaded container engine into each queue before linking its
@@ -73,21 +105,34 @@ void serverConnect(pqServer* server)
   {
     return;
   }
-  g_projectRootLink.removeAllPropertyLinks();
-  g_containerEngineLink.removeAllPropertyLinks();
-  for (const auto& queue : g_queuesToRemove)
+  for (auto& entry : g_containerQueues)
   {
+    auto& registration = entry.second;
+    registration.projectRootLink.removeAllPropertyLinks();
+    registration.containerEngineLink.removeAllPropertyLinks();
+    if (!registration.queue)
+    {
+      // A saved path may make an engine available even when it was absent from PATH
+      // when the job plugin registered.
+      if (auto managers = registration.managers.lock())
+      {
+        const char* engine = vtkSMPropertyHelper(smtkProxy, "ContainerEnginePath").GetAsString();
+        registration.queue = createContainerQueue(managers, engine ? engine : "", "");
+      }
+      if (!registration.queue)
+      {
+        continue;
+      }
+    }
+    auto* queue = registration.queue.get();
     // This one-way link initializes queues created before settings were loaded
     // and tracks applied settings changes. Do not copy queue defaults back into
     // the user's settings.
-    g_containerEngineLink.addPropertyLink(
-      queue.get(),
-      "engineExecutable",
-      "",
-      smtkProxy,
-      smtkProxy->GetProperty("ContainerEnginePath"));
-    g_projectRootLink.addPropertyLink(
-      queue.get(),
+    registration.containerEngineLink.addPropertyLink(
+      queue, "engineExecutable", "", smtkProxy, smtkProxy->GetProperty("ContainerEnginePath"));
+    registration.projectRootLink.setAutoUpdateVTKObjects(true);
+    registration.projectRootLink.addPropertyLink(
+      queue,
       "rootJobDirectory",
       SIGNAL(rootJobDirectoryChanging(const std::filesystem::path&, const std::filesystem::path&)),
       smtkProxy,
@@ -98,8 +143,11 @@ void serverConnect(pqServer* server)
 // When a server disconnects, disconnect any property links.
 void serverDisconnect(pqServer*)
 {
-  g_projectRootLink.removeAllPropertyLinks();
-  g_containerEngineLink.removeAllPropertyLinks();
+  for (auto& entry : g_containerQueues)
+  {
+    entry.second.projectRootLink.removeAllPropertyLinks();
+    entry.second.containerEngineLink.removeAllPropertyLinks();
+  }
 }
 
 // Bind queues to settings once the application and its server are ready.
@@ -129,12 +177,6 @@ void syncSettings()
 
 void Registrar::registerTo(const smtk::common::Managers::Ptr& managers)
 {
-  auto* smtkSettings = vtkSMTKSettings::GetInstance();
-  const char* cep = smtkSettings->GetContainerEnginePath();
-  std::string containerEnginePath = cep && cep[0] ? cep : "podman";
-  const char* prf = smtkSettings->GetProjectsRootFolder();
-  std::string projectsRootFolder = (prf && prf[0] ? prf : "");
-
   auto resourceManager = managers->get<smtk::resource::Manager::Ptr>();
   auto operationManager = managers->get<smtk::operation::Manager::Ptr>();
   auto jobManager = managers->get<smtk::job::Manager::Ptr>();
@@ -186,34 +228,16 @@ void Registrar::registerTo(const smtk::common::Managers::Ptr& managers)
           false,
           "Reload artifacts as job stages complete."));
     }
-#ifndef Q_OS_WIN
-    auto containerQueue =
-      smtk::qt::job::ContainerQueue::createOrRestore<smtk::qt::job::ContainerQueue>(
-        /* name */ "container_queue",
-        /* description */
-        R"(A queue that runs each of its jobs in a container hosted by the local machine.)",
-        /* location */ "localhost",
-        /* maximum job size */ -1,
-        /* capability tags */ { "container"_token, "bash"_token, "local"_token },
-        containerEnginePath,
-        /* remove queue on destruction */ false,
-        smtk::common::UUID("d865c244-55c1-4b37-8d91-e179196db51a"),
-        projectsRootFolder,
-        /* docker UID */ -1,
-        /* docker GID */ -1,
-        resourceManager,
-        operationManager,
-        jobManager);
-    g_queuesToRemove.insert(containerQueue);
-    g_projectRootLink.setAutoUpdateVTKObjects(true);
-    if (jobManager->queues().manage(containerQueue))
+    auto [entry, inserted] = g_containerQueues.try_emplace(managers.get());
+    if (inserted)
     {
-      // Make the container queue the active queue active, except
-      // on windows. (We should undo this change when possible.)
-      jobManager->activeQueue().switchTo(containerQueue.get());
+      auto* settings = vtkSMTKSettings::GetInstance();
+      const char* engine = settings->GetContainerEnginePath();
+      const char* root = settings->GetProjectsRootFolder();
+      entry->second.managers = managers;
+      entry->second.queue = createContainerQueue(managers, engine ? engine : "", root ? root : "");
+      syncSettings();
     }
-    syncSettings();
-#endif // Q_OS_WIN
   }
 }
 
@@ -223,13 +247,17 @@ void Registrar::unregisterFrom(const smtk::common::Managers::Ptr& managers)
   {
     g_artifactObservers.erase(operationManager.get());
   }
-  auto jobManager = managers->get<smtk::job::Manager::Ptr>();
-  if (jobManager)
+  auto entry = g_containerQueues.find(managers.get());
+  if (entry != g_containerQueues.end())
   {
-    for (const auto& queue : g_queuesToRemove)
+    if (auto jobManager = managers->get<smtk::job::Manager::Ptr>())
     {
-      jobManager->queues().unmanage(queue);
+      if (entry->second.queue)
+      {
+        jobManager->queues().unmanage(entry->second.queue);
+      }
     }
+    g_containerQueues.erase(entry);
   }
 }
 
