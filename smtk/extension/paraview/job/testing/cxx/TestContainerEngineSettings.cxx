@@ -18,6 +18,7 @@
  * with a built-in ParaView session. It checks that:
  * - A missing engine leaves the shell queue active and creates no container queue.
  * - A saved executable path enables a queue when Podman is absent from PATH.
+ * - Applying an executable path can enable a queue after startup.
  * - A queue created before settings load receives the saved absolute path.
  * - The settings proxy forwards the path to the C++ settings object.
  * - Pending edits leave queues unchanged; applied edits update the path and
@@ -28,8 +29,7 @@
  * - Machine setup fails cleanly if the configured executable disappears.
  *
  * Paths containing spaces are intentional. The test uses copies of its own
- * executable for discovery and keeps the project root empty when a queue is
- * created so those copies are never launched.
+ * executable for discovery and avoids launching those copies.
  * Queue storage and Qt preferences use temporary directories. CTest passes the
  * settings plugin path as argv[1] and --disable-registry to avoid loading or
  * saving the user's ParaView settings.
@@ -65,6 +65,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QVariant>
 
 namespace
 {
@@ -80,6 +81,32 @@ public:
     s_userConfigurationDirectory = directory;
   }
 };
+
+smtk::common::Managers::Ptr createManagers()
+{
+  auto managers = smtk::common::Managers::create();
+  managers->insert(smtk::resource::Manager::create());
+  managers->insert(smtk::operation::Manager::create());
+  managers->insert(smtk::job::Manager::create());
+  return managers;
+}
+
+void testMissingEngineDuringMachineSetup(
+  smtk::qt::job::ContainerQueue& queue,
+  const QString& executable)
+{
+  test(QFile::remove(executable), "Simulate removal of a previously available executable.");
+  queue.setProperty("engineExecutable", executable);
+  // Exercise the machine setup path on Linux as well as Windows and macOS.
+  qputenv("SMTK_PODMAN_MACHINE", "1");
+  auto setup = smtk::qt::job::UpdateContainerQueueMachine::create();
+  test(setup->parameters()->associate(queue.shared_from_this()), "Select the queue to initialize.");
+  test(
+    setup->operate()->findInt("outcome")->value() ==
+        static_cast<int>(smtk::operation::Operation::Outcome::FAILED) &&
+      !queue.queueOnline(),
+    "A missing executable must fail machine setup and leave the queue offline.");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -113,11 +140,8 @@ int main(int argc, char** argv)
     QStandardPaths::findExecutable("podman").isEmpty(), "Isolate the test from installed Podman.");
 
   using Registrar = smtk::extension::paraview::job::Registrar;
-  auto fallbackManagers = smtk::common::Managers::create();
-  auto fallbackJobs = smtk::job::Manager::create();
-  fallbackManagers->insert(smtk::resource::Manager::create());
-  fallbackManagers->insert(smtk::operation::Manager::create());
-  fallbackManagers->insert(fallbackJobs);
+  auto fallbackManagers = createManagers();
+  auto fallbackJobs = fallbackManagers->get<smtk::job::Manager::Ptr>();
   auto shell = smtk::qt::job::ShellQueue::createOrRestore<smtk::qt::job::ShellQueue>(
     "test_shell_queue", "Shell fallback", "localhost");
   test(fallbackJobs->queues().manage(shell), "Register the shell queue.");
@@ -132,13 +156,8 @@ int main(int argc, char** argv)
   localSettings->SetProjectsRootFolder("");
 
   test(QFile::copy(testExecutable, defaultEngine), "Put a discoverable Podman on PATH.");
-  auto resources = smtk::resource::Manager::create();
-  auto operations = smtk::operation::Manager::create();
-  auto jobs = smtk::job::Manager::create();
-  auto managers = smtk::common::Managers::create();
-  managers->insert(resources);
-  managers->insert(operations);
-  managers->insert(jobs);
+  auto managers = createManagers();
+  auto jobs = managers->get<smtk::job::Manager::Ptr>();
   // Create the queue before the session loads its saved settings. An empty
   // project root avoids starting or reconfiguring any Podman machine.
   Registrar::registerTo(managers);
@@ -155,6 +174,8 @@ int main(int argc, char** argv)
   test(server != nullptr, "Create a session that loads saved settings.");
   auto* settings = server->proxyManager()->GetProxy("settings", "SMTKSettings");
   test(settings != nullptr, "The session must register SMTK settings.");
+  // Let the registrar apply the settings after ParaView finishes loading them.
+  QCoreApplication::processEvents();
   test(
     queue->engineExecutable() == savedPath,
     "A queue created before settings load must receive the saved absolute path.");
@@ -167,31 +188,40 @@ int main(int argc, char** argv)
     "Loading a valid saved path must enable the container queue with Podman absent from PATH.");
 
   vtkSMUncheckedPropertyHelper(settings, "ContainerEnginePath").Set(appliedPath.c_str());
+  QCoreApplication::processEvents();
   test(
     queue->engineExecutable() == savedPath,
     "Unapplied settings edits must not change the engine used by existing jobs.");
   vtkSMPropertyHelper(settings, "ContainerEnginePath").Set(appliedPath.c_str());
+  const auto projectsRoot = directory.path().toStdString();
+  vtkSMPropertyHelper(settings, "ProjectsRootFolder").Set(projectsRoot.c_str());
   settings->UpdateVTKObjects();
+  QCoreApplication::processEvents();
   test(
     queue->engineExecutable() == appliedPath && queue->engine().data() == "docker",
     "Changing the applied setting must update the existing queue's path and engine.");
   test(
     std::string(localSettings->GetContainerEnginePath()) == appliedPath,
     "Applied changes must also reach the C++ settings object.");
+  test(
+    queue->property("rootJobDirectory").toString() == directory.path(),
+    "Apply the projects root with the new engine.");
 
-  auto lateManagers = smtk::common::Managers::create();
-  auto lateJobs = smtk::job::Manager::create();
-  lateManagers->insert(smtk::resource::Manager::create());
-  lateManagers->insert(smtk::operation::Manager::create());
-  lateManagers->insert(lateJobs);
+  auto lateManagers = createManagers();
+  auto lateJobs = lateManagers->get<smtk::job::Manager::Ptr>();
   Registrar::registerTo(lateManagers);
   auto* lateQueue = dynamic_cast<smtk::qt::job::ContainerQueue*>(lateJobs->defaultQueue());
   test(
     lateQueue && lateQueue->engineExecutable() == appliedPath,
     "Queues registered after settings load must also receive the configured engine.");
 
+  // Clear the root while Docker is selected to avoid triggering Podman machine setup.
+  vtkSMPropertyHelper(settings, "ProjectsRootFolder").Set("");
+  settings->UpdateVTKObjects();
+  QCoreApplication::processEvents();
   vtkSMPropertyHelper(settings, "ContainerEnginePath").Set("");
   settings->UpdateVTKObjects();
+  QCoreApplication::processEvents();
   test(
     queue->engineExecutable() == "podman" && lateQueue->engineExecutable() == "podman",
     "Clearing the path must restore the default engine in all registered queues.");
@@ -199,18 +229,24 @@ int main(int argc, char** argv)
     std::string(vtkSMPropertyHelper(settings, "ContainerEnginePath").GetAsString()).empty(),
     "The queue's default must not overwrite the user's empty setting.");
 
-  test(QFile::remove(savedEngine), "Simulate removal of a previously available executable.");
-  queue->setProperty("engineExecutable", savedEngine);
-  // Exercise the machine setup path on Linux as well as Windows and macOS.
-  qputenv("SMTK_PODMAN_MACHINE", "1");
-  auto setup = smtk::qt::job::UpdateContainerQueueMachine::create();
+  // Keep the session open and start again with only the shell queue available.
+  Registrar::unregisterFrom(fallbackManagers);
+  fallbackJobs->activeQueue().switchTo(shell.get());
+  Registrar::registerTo(fallbackManagers);
+  vtkSMUncheckedPropertyHelper(settings, "ContainerEnginePath").Set(appliedPath.c_str());
+  QCoreApplication::processEvents();
   test(
-    setup->parameters()->associate(queue->shared_from_this()), "Select the queue to initialize.");
+    fallbackJobs->defaultQueue() == shell.get() &&
+      !fallbackJobs->queues().findByName("container_queue"),
+    "A pending path must leave the shell queue active.");
+  vtkSMPropertyHelper(settings, "ContainerEnginePath").Set(appliedPath.c_str());
+  settings->UpdateVTKObjects();
+  QCoreApplication::processEvents();
   test(
-    setup->operate()->findInt("outcome")->value() ==
-        static_cast<int>(smtk::operation::Operation::Outcome::FAILED) &&
-      !queue->queueOnline(),
-    "A missing executable must fail machine setup and leave the queue offline.");
+    dynamic_cast<smtk::qt::job::ContainerQueue*>(fallbackJobs->defaultQueue()) != nullptr,
+    "Applying an available engine must create the queue without reconnecting.");
+
+  testMissingEngineDuringMachineSetup(*queue, savedEngine);
 
   Registrar::unregisterFrom(lateManagers);
   Registrar::unregisterFrom(fallbackManagers);
