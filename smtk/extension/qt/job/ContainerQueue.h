@@ -47,6 +47,7 @@ public:
   smtkCreateMacro(smtk::job::Queue);
   smtkSharedFromThisMacro(smtk::job::Queue);
 
+  /// Create or restore a queue when its container engine executable is available.
   template<typename QueueType>
   static std::shared_ptr<QueueType> createOrRestore(
     const std::string& name,
@@ -66,6 +67,14 @@ public:
       std::shared_ptr<smtk::operation::Manager>(),
     const std::shared_ptr<smtk::job::Manager>& jobManager = std::shared_ptr<smtk::job::Manager>())
   {
+    const auto engineExecutable = containerEngineExecutable.empty()
+      ? std::filesystem::path("podman")
+      : containerEngineExecutable;
+    if (!isEngineExecutableAvailable(engineExecutable))
+    {
+      return nullptr;
+    }
+
     std::shared_ptr<QueueType> queue = Superclass::createOrRestore<QueueType>(
       name,
       description,
@@ -79,7 +88,7 @@ public:
       jobManager);
     if (queue)
     {
-      queue->setEngineExecutable(containerEngineExecutable);
+      queue->setEngineExecutable(engineExecutable);
       if (dockerUserId >= 0)
       {
         queue->setDockerUID(dockerUserId);
@@ -230,6 +239,8 @@ protected:
   bool setMetadata(const std::string& key, const std::string& value);
 
 private:
+  static bool isEngineExecutableAvailable(const std::filesystem::path& executable);
+
   class Internal;
   std::unique_ptr<Internal> m_p;
   std::filesystem::path m_rootJobDirectory;
